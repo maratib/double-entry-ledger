@@ -71,4 +71,23 @@ public interface TransactionEntryRepository extends JpaRepository<TransactionEnt
             @Param("startDate") OffsetDateTime startDate,
             @Param("endDate") OffsetDateTime endDate,
             Pageable pageable);
+
+    @Query("SELECT e.transaction.id FROM TransactionEntry e " +
+            "GROUP BY e.transaction.id " +
+            "HAVING SUM(CASE WHEN e.entryType = com.vrtx.ledger.domain.transaction.EntryType.DEBIT THEN e.amount ELSE 0 END) != " +
+            "       SUM(CASE WHEN e.entryType = com.vrtx.ledger.domain.transaction.EntryType.CREDIT THEN e.amount ELSE 0 END)")
+    List<UUID> findUnbalancedTransactionIds();
+
+    @Query("SELECT e.currency, " +
+            "SUM(CASE WHEN e.entryType = com.vrtx.ledger.domain.transaction.EntryType.DEBIT THEN e.amount ELSE 0 END), " +
+            "SUM(CASE WHEN e.entryType = com.vrtx.ledger.domain.transaction.EntryType.CREDIT THEN e.amount ELSE 0 END) " +
+            "FROM TransactionEntry e " +
+            "GROUP BY e.currency")
+    List<Object[]> checkGlobalBalancingPerCurrency();
+
+    @Query("SELECT e.id FROM TransactionEntry e WHERE e.currency != e.account.currency")
+    List<UUID> findEntriesWithCurrencyMismatch();
+
+    @Query("SELECT e.id FROM TransactionEntry e WHERE e.currency != e.transaction.currency")
+    List<UUID> findEntriesWithTransactionCurrencyMismatch();
 }
