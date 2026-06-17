@@ -1,6 +1,12 @@
 # VRTX Ledger System
 
-An enterprise-grade double-entry financial ledger service built with Spring Boot 4.1.0, Java 21, and PostgreSQL 18. It enforces absolute consistency, concurrency safety, dynamic balance calculations, and continuous reconciliation auditing.
+An enterprise-grade double-entry financial ledger service built with Spring Boot 4.1.0, Java 21, and PostgreSQL 18. 
+
+It enforces 
+- absolute consistency, 
+- concurrency safety, 
+- dynamic balance calculations, 
+- and continuous reconciliation auditing.
 
 ---
 
@@ -68,3 +74,10 @@ For in-depth explanations, refer to:
 - **[trace.md](docs/trace.md)**: Auditing patterns, linked reversals, and reconciliation validation queries.
 - **[schema.md](docs/schema.md)**: Database specifications, ERD, columns, and index maps.
 - **[POSTMAN COLLECTION](docs/vrtx_ledger.postman_collection.json)**: Importable Postman collection containing pre-configured request configurations for all endpoints.
+
+## 5. Created by
+
+**Maratib Ali Khan**
+
+- [LinkedIn Profile](https://www.linkedin.com/in/maratibali)
+- [Blog](https://maratib.github.io)
