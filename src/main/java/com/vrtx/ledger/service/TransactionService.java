@@ -1,18 +1,23 @@
 package com.vrtx.ledger.service;
 
+import com.vrtx.ledger.api.dto.request.PaymentRequest;
+import com.vrtx.ledger.api.dto.response.TransactionResponse;
 import com.vrtx.ledger.domain.account.Account;
 import com.vrtx.ledger.domain.account.AccountRepository;
-import com.vrtx.ledger.domain.transaction.EntryType;
-import com.vrtx.ledger.domain.transaction.Transaction;
-import com.vrtx.ledger.domain.transaction.TransactionRepository;
-import com.vrtx.ledger.domain.transaction.TransactionEntryRepository;
+import com.vrtx.ledger.domain.transaction.*;
+import com.vrtx.ledger.exception.InsufficientBalanceException;
+import com.vrtx.ledger.exception.ResourceNotFoundException;
+import com.vrtx.ledger.exception.TransactionValidationException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 @Service
 @RequiredArgsConstructor
@@ -23,6 +28,7 @@ public class TransactionService {
     private final TransactionEntryRepository transactionEntryRepository;
     private final AccountRepository accountRepository;
     private final TransactionValidator transactionValidator;
+    private final IdempotencyService idempotencyService;
 
     @Transactional(readOnly = true)
     public BigDecimal calculateBalance(UUID accountId) {
@@ -41,11 +47,143 @@ public class TransactionService {
         return transactionRepository.calculateTotalByAccountAndEntryType(accountId, EntryType.DEBIT);
     }
 
+    @Transactional
+    public TransactionResponse processPayment(PaymentRequest request) {
+        log.info("Processing payment with idempotency key: {}", request.getIdempotencyKey());
+
+        // 1. Check idempotency
+        idempotencyService.checkIdempotency(request.getIdempotencyKey());
+
+        // 2. Lock and retrieve payer and merchant accounts
+        Account payerAccount = accountRepository.findByIdWithLock(request.getPayerAccountId())
+                .orElseThrow(() -> new ResourceNotFoundException("Payer account not found: " + request.getPayerAccountId()));
+        Account merchantAccount = accountRepository.findByIdWithLock(request.getMerchantAccountId())
+                .orElseThrow(() -> new ResourceNotFoundException("Merchant account not found: " + request.getMerchantAccountId()));
+
+        // 3. Validate accounts are active and currency matches
+        transactionValidator.validateAccountActiveAndCurrency(payerAccount, request.getCurrency());
+        transactionValidator.validateAccountActiveAndCurrency(merchantAccount, request.getCurrency());
+
+        // 4. Calculate fee if provided
+        BigDecimal feeAmount = request.getFeeAmount() != null ? request.getFeeAmount() : BigDecimal.ZERO;
+        Account feeAccount = null;
+        if (feeAmount.compareTo(BigDecimal.ZERO) > 0) {
+            if (request.getFeeAccountId() == null) {
+                throw new TransactionValidationException("Fee account required when fee amount is specified");
+            }
+            feeAccount = accountRepository.findByIdWithLock(request.getFeeAccountId())
+                    .orElseThrow(() -> new ResourceNotFoundException("Fee account not found: " + request.getFeeAccountId()));
+            transactionValidator.validateAccountActiveAndCurrency(feeAccount, request.getCurrency());
+        }
+
+        // Validate fee amount is not negative
+        if (feeAmount.compareTo(BigDecimal.ZERO) < 0) {
+            throw new TransactionValidationException("Fee amount cannot be negative");
+        }
+
+        BigDecimal merchantAmount = request.getAmount().subtract(feeAmount);
+        if (merchantAmount.compareTo(BigDecimal.ZERO) < 0) {
+            throw new TransactionValidationException("Amount must be greater than or equal to fee amount");
+        }
+
+        // 5. Check payer balance
+        BigDecimal payerBalance = calculateBalance(payerAccount.getId());
+        if (payerBalance.compareTo(request.getAmount()) < 0) {
+            throw new InsufficientBalanceException(
+                    String.format("Insufficient balance. Available: %s, Required: %s",
+                            payerBalance, request.getAmount())
+            );
+        }
+
+        // 6. Create payment transaction
+        Transaction transaction = Transaction.builder()
+                .transactionType(TransactionType.PAYMENT)
+                .idempotencyKey(request.getIdempotencyKey())
+                .description(request.getDescription())
+                .totalAmount(request.getAmount())
+                .currency(request.getCurrency())
+                .metadata(request.getMetadata())
+                .status(TransactionStatus.COMPLETED)
+                .completedAt(OffsetDateTime.now())
+                .build();
+
+        // 7. Add double entries
+        // Debit: Payer account
+        TransactionEntry debitEntry = TransactionEntry.builder()
+                .account(payerAccount)
+                .entryType(EntryType.DEBIT)
+                .amount(request.getAmount())
+                .currency(request.getCurrency())
+                .description("Payment of " + request.getAmount() + " " + request.getCurrency())
+                .build();
+        transaction.addEntry(debitEntry);
+
+        // Credit: Merchant account (amount minus fee)
+        TransactionEntry merchantCredit = TransactionEntry.builder()
+                .account(merchantAccount)
+                .entryType(EntryType.CREDIT)
+                .amount(merchantAmount)
+                .currency(request.getCurrency())
+                .description("Payment received of " + merchantAmount + " " + request.getCurrency())
+                .build();
+        transaction.addEntry(merchantCredit);
+
+        // Credit: Fee account if applicable
+        if (feeAmount.compareTo(BigDecimal.ZERO) > 0 && feeAccount != null) {
+            TransactionEntry feeEntry = TransactionEntry.builder()
+                    .account(feeAccount)
+                    .entryType(EntryType.CREDIT)
+                    .amount(feeAmount)
+                    .currency(request.getCurrency())
+                    .description("Fee collected of " + feeAmount + " " + request.getCurrency())
+                    .build();
+            transaction.addEntry(feeEntry);
+        }
+
+        // 8. Validate double-entry balance
+        transactionValidator.validateTransactionBalance(transaction);
+
+        // 9. Save transaction
+        Transaction savedTransaction = transactionRepository.save(transaction);
+
+        // 10. Save idempotency key
+        idempotencyService.saveIdempotencyKey(request.getIdempotencyKey(), savedTransaction.getId(), 24);
+
+        log.info("Payment processed successfully. Transaction ID: {}", savedTransaction.getId());
+        return mapToResponse(savedTransaction);
+    }
+
     public void validateTransaction(Transaction transaction) {
         transactionValidator.validateTransactionBalance(transaction);
     }
 
     public void validateAccountActiveAndCurrency(Account account, String currency) {
         transactionValidator.validateAccountActiveAndCurrency(account, currency);
+    }
+
+    private TransactionResponse mapToResponse(Transaction transaction) {
+        List<TransactionResponse.EntryResponse> entries = transaction.getEntries().stream()
+                .map(e -> TransactionResponse.EntryResponse.builder()
+                        .accountId(e.getAccount().getId())
+                        .accountName(e.getAccount().getAccountName())
+                        .entryType(e.getEntryType().name())
+                        .amount(e.getAmount())
+                        .currency(e.getCurrency())
+                        .description(e.getDescription())
+                        .build())
+                .collect(Collectors.toList());
+
+        return TransactionResponse.builder()
+                .transactionId(transaction.getId())
+                .transactionReference(transaction.getTransactionReference())
+                .transactionType(transaction.getTransactionType().name())
+                .status(transaction.getStatus())
+                .description(transaction.getDescription())
+                .totalAmount(transaction.getTotalAmount())
+                .currency(transaction.getCurrency())
+                .entries(entries)
+                .createdAt(transaction.getCreatedAt())
+                .completedAt(transaction.getCompletedAt())
+                .build();
     }
 }
