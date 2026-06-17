@@ -2,6 +2,7 @@ package com.vrtx.ledger.service;
 
 import com.vrtx.ledger.api.dto.request.PaymentRequest;
 import com.vrtx.ledger.api.dto.request.RefundRequest;
+import com.vrtx.ledger.api.dto.request.SettlementRequest;
 import com.vrtx.ledger.api.dto.request.TransferRequest;
 import com.vrtx.ledger.api.dto.response.TransactionResponse;
 import com.vrtx.ledger.domain.account.Account;
@@ -313,6 +314,76 @@ public class TransactionService {
         idempotencyService.saveIdempotencyKey(request.getIdempotencyKey(), savedTransaction.getId(), 24);
 
         log.info("Transfer processed successfully. Transaction ID: {}", savedTransaction.getId());
+        return mapToResponse(savedTransaction);
+    }
+
+    @Transactional
+    public TransactionResponse processSettlement(SettlementRequest request) {
+        log.info("Processing settlement with idempotency key: {}", request.getIdempotencyKey());
+
+        // 1. Check idempotency
+        idempotencyService.checkIdempotency(request.getIdempotencyKey());
+
+        // 2. Lock and load accounts
+        Account merchantAccount = accountRepository.findByIdWithLock(request.getMerchantAccountId())
+                .orElseThrow(() -> new ResourceNotFoundException("Merchant account not found: " + request.getMerchantAccountId()));
+        Account settlementAccount = accountRepository.findByIdWithLock(request.getSettlementAccountId())
+                .orElseThrow(() -> new ResourceNotFoundException("Settlement account not found: " + request.getSettlementAccountId()));
+
+        // 3. Validate accounts
+        transactionValidator.validateAccountActiveAndCurrency(merchantAccount, request.getCurrency());
+        transactionValidator.validateAccountActiveAndCurrency(settlementAccount, request.getCurrency());
+
+        // 4. Check merchant balance
+        BigDecimal merchantBalance = calculateBalance(merchantAccount.getId());
+        if (merchantBalance.compareTo(request.getAmount()) < 0) {
+            throw new InsufficientBalanceException(
+                    String.format("Merchant has insufficient balance for settlement. Available: %s, Required: %s",
+                            merchantBalance, request.getAmount())
+            );
+        }
+
+        // 5. Create settlement transaction
+        Transaction transaction = Transaction.builder()
+                .transactionType(TransactionType.SETTLEMENT)
+                .idempotencyKey(request.getIdempotencyKey())
+                .description(request.getDescription())
+                .totalAmount(request.getAmount())
+                .currency(request.getCurrency())
+                .metadata(request.getMetadata())
+                .status(TransactionStatus.COMPLETED)
+                .completedAt(OffsetDateTime.now())
+                .build();
+
+        // 6. Add entries (Debit Merchant, Credit Settlement)
+        TransactionEntry debitEntry = TransactionEntry.builder()
+                .account(merchantAccount)
+                .entryType(EntryType.DEBIT)
+                .amount(request.getAmount())
+                .currency(request.getCurrency())
+                .description("Settlement to settlement account")
+                .build();
+        transaction.addEntry(debitEntry);
+
+        TransactionEntry creditEntry = TransactionEntry.builder()
+                .account(settlementAccount)
+                .entryType(EntryType.CREDIT)
+                .amount(request.getAmount())
+                .currency(request.getCurrency())
+                .description("Settlement from merchant")
+                .build();
+        transaction.addEntry(creditEntry);
+
+        // 7. Validate double-entry balance
+        transactionValidator.validateTransactionBalance(transaction);
+
+        // 8. Save transaction
+        Transaction savedTransaction = transactionRepository.save(transaction);
+
+        // 9. Save idempotency key
+        idempotencyService.saveIdempotencyKey(request.getIdempotencyKey(), savedTransaction.getId(), 24);
+
+        log.info("Settlement processed successfully. Transaction ID: {}", savedTransaction.getId());
         return mapToResponse(savedTransaction);
     }
 

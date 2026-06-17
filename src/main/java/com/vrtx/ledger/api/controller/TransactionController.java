@@ -2,6 +2,7 @@ package com.vrtx.ledger.api.controller;
 
 import com.vrtx.ledger.api.dto.request.PaymentRequest;
 import com.vrtx.ledger.api.dto.request.RefundRequest;
+import com.vrtx.ledger.api.dto.request.SettlementRequest;
 import com.vrtx.ledger.api.dto.request.TransferRequest;
 import com.vrtx.ledger.api.dto.response.TransactionResponse;
 import com.vrtx.ledger.service.TransactionService;
@@ -47,6 +48,14 @@ public class TransactionController {
     public ResponseEntity<TransactionResponse> processTransfer(@Valid @RequestBody TransferRequest request) {
         log.info("Received transfer request with idempotency key: {}", request.getIdempotencyKey());
         TransactionResponse response = transactionService.processTransfer(request);
+        return ResponseEntity.status(HttpStatus.CREATED).body(response);
+    }
+
+    @PostMapping("/settlement")
+    @Operation(summary = "Process merchant settlement", description = "Debits the merchant and credits the settlement account")
+    public ResponseEntity<TransactionResponse> processSettlement(@Valid @RequestBody SettlementRequest request) {
+        log.info("Received settlement request with idempotency key: {}", request.getIdempotencyKey());
+        TransactionResponse response = transactionService.processSettlement(request);
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }
 }
