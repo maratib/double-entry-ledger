@@ -4,6 +4,7 @@ import com.vrtx.ledger.api.dto.request.PaymentRequest;
 import com.vrtx.ledger.api.dto.request.RefundRequest;
 import com.vrtx.ledger.api.dto.request.SettlementRequest;
 import com.vrtx.ledger.api.dto.request.TransferRequest;
+import com.vrtx.ledger.api.dto.response.LedgerResponse;
 import com.vrtx.ledger.api.dto.response.TransactionResponse;
 import com.vrtx.ledger.domain.account.Account;
 import com.vrtx.ledger.domain.account.AccountRepository;
@@ -14,6 +15,9 @@ import com.vrtx.ledger.exception.ResourceNotFoundException;
 import com.vrtx.ledger.exception.TransactionValidationException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -385,6 +389,52 @@ public class TransactionService {
 
         log.info("Settlement processed successfully. Transaction ID: {}", savedTransaction.getId());
         return mapToResponse(savedTransaction);
+    }
+
+    @Transactional(readOnly = true)
+    public LedgerResponse getAccountLedger(UUID accountId, int page, int size) {
+        log.info("Fetching ledger for account: {}", accountId);
+
+        Account account = accountRepository.findById(accountId)
+                .orElseThrow(() -> new ResourceNotFoundException("Account not found: " + accountId));
+
+        Pageable pageable = PageRequest.of(page, size);
+        Page<Transaction> transactionPage = transactionRepository.findTransactionsByAccountId(accountId, pageable);
+
+        // Calculate balance
+        BigDecimal balance = calculateBalance(accountId);
+        BigDecimal totalDebits = calculateTotalDebits(accountId);
+        BigDecimal totalCredits = calculateTotalCredits(accountId);
+
+        List<LedgerResponse.LedgerEntry> entries = transactionPage.getContent().stream()
+                .flatMap(t -> t.getEntries().stream()
+                        .filter(e -> e.getAccount().getId().equals(accountId))
+                        .map(e -> LedgerResponse.LedgerEntry.builder()
+                                .transactionId(t.getId())
+                                .transactionReference(t.getTransactionReference())
+                                .transactionType(t.getTransactionType().name())
+                                .entryType(e.getEntryType().name())
+                                .amount(e.getAmount())
+                                .currency(e.getCurrency())
+                                .description(e.getDescription())
+                                .timestamp(e.getCreatedAt())
+                                .build()))
+                .collect(Collectors.toList());
+
+        return LedgerResponse.builder()
+                .accountId(account.getId())
+                .accountNumber(account.getAccountNumber())
+                .accountName(account.getAccountName())
+                .balance(balance)
+                .totalDebits(totalDebits)
+                .totalCredits(totalCredits)
+                .currency(account.getCurrency())
+                .transactions(entries)
+                .page(page)
+                .size(size)
+                .totalElements(transactionPage.getTotalElements())
+                .totalPages(transactionPage.getTotalPages())
+                .build();
     }
 
     public void validateTransaction(Transaction transaction) {
