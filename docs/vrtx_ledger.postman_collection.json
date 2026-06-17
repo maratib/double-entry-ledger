@@ -1,0 +1,212 @@
+{
+  "info": {
+    "_postman_id": "a6d8924b-3ef1-4b13-90d2-b67c30ee1d62",
+    "name": "VRTX Ledger System",
+    "description": "Postman Collection for VRTX Ledger System API endpoints including payments, refunds, transfers, settlements, paginated ledger queries, and dynamic reconciliation audits.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "Transactions",
+      "item": [
+        {
+          "name": "Process Card Payment",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"idempotencyKey\": \"{{$guid}}\",\n  \"payerAccountId\": \"b20b22a0-4f51-4d32-9cb7-66a7b7a13ad1\",\n  \"merchantAccountId\": \"c10b22a0-4f51-4d32-9cb7-66a7b7a13ad2\",\n  \"amount\": 100.00,\n  \"feeAmount\": 3.00,\n  \"feeAccountId\": \"3e9b148c-1e8b-4b13-90d2-b67c30ee1d62\",\n  \"currency\": \"USD\",\n  \"description\": \"Card payment of $100.00\",\n  \"metadata\": \"{\\\"terminal_id\\\": \\\"TERM-801\\\"}\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/transactions/payment",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "payment"
+              ]
+            },
+            "description": "Debits the customer, credits the merchant, and collects a fee if applicable. Checks idempotency keys and locks user accounts pessimistically."
+          },
+          "response": []
+        },
+        {
+          "name": "Process Refund / Reversal",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"idempotencyKey\": \"{{$guid}}\",\n  \"originalTransactionId\": \"a10b22a0-4f51-4d32-9cb7-66a7b7a13ad0\",\n  \"merchantAccountId\": \"c10b22a0-4f51-4d32-9cb7-66a7b7a13ad2\",\n  \"customerAccountId\": \"b20b22a0-4f51-4d32-9cb7-66a7b7a13ad1\",\n  \"amount\": 100.00,\n  \"currency\": \"USD\",\n  \"description\": \"Refund of purchase REF-001\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/transactions/refund",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "refund"
+              ]
+            },
+            "description": "Debits the merchant, credits the customer, and links the refund transaction back to the original checkout ID."
+          },
+          "response": []
+        },
+        {
+          "name": "Process Wallet Transfer",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"idempotencyKey\": \"{{$guid}}\",\n  \"sourceAccountId\": \"b20b22a0-4f51-4d32-9cb7-66a7b7a13ad1\",\n  \"destinationAccountId\": \"c10b22a0-4f51-4d32-9cb7-66a7b7a13ad2\",\n  \"amount\": 50.00,\n  \"currency\": \"USD\",\n  \"description\": \"Peer-to-peer wallet transfer\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/transactions/transfer",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "transfer"
+              ]
+            },
+            "description": "Performs peer-to-peer virtual balance transfer between two active accounts in the same currency pool."
+          },
+          "response": []
+        },
+        {
+          "name": "Process Merchant Settlement",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json",
+                "type": "text"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"idempotencyKey\": \"{{$guid}}\",\n  \"merchantAccountId\": \"c10b22a0-4f51-4d32-9cb7-66a7b7a13ad2\",\n  \"settlementAccountId\": \"d30b22a0-4f51-4d32-9cb7-66a7b7a13ad3\",\n  \"amount\": 500.00,\n  \"currency\": \"USD\",\n  \"description\": \"Settlement run payout\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/transactions/settlement",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "settlement"
+              ]
+            },
+            "description": "Transfers virtual balances from merchant accounts to external system settlement nodes."
+          },
+          "response": []
+        },
+        {
+          "name": "Run Ledger Reconciliation Audit",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transactions/reconcile",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transactions",
+                "reconcile"
+              ]
+            },
+            "description": "Runs system-wide database checking routines auditing double-entry mathematical balancing and currency alignment."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Accounts",
+      "item": [
+        {
+          "name": "Get Account Ledger (Paginated)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/accounts/b20b22a0-4f51-4d32-9cb7-66a7b7a13ad1/ledger?page=0&size=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "accounts",
+                "b20b22a0-4f51-4d32-9cb7-66a7b7a13ad1",
+                "ledger"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "0"
+                },
+                {
+                  "key": "size",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": "Fetches a chronologically ordered list of transaction entries for the target account, including dynamic statement balance summaries."
+          },
+          "response": []
+        }
+      ]
+    }
+  ],
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          ""
+        ]
+      }
+    },
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          ""
+        ]
+      }
+    }
+  ],
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8080",
+      "type": "string"
+    }
+  ]
+}
