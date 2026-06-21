@@ -165,7 +165,7 @@ public class PaymentControllerIT extends BaseIT {
     }
 
     @Test
-    void shouldReturn409ForDuplicateIdempotencyKey() {
+    void shouldReplayResponseForDuplicateIdempotencyKey() {
         addInitialBalance(userAccount, new BigDecimal("200.00"));
         String idemKey = UUID.randomUUID().toString();
 
@@ -178,24 +178,33 @@ public class PaymentControllerIT extends BaseIT {
                 .build();
 
         // First request succeeds
-        restTestClient
+        TransactionResponse firstResponse = restTestClient
                 .post()
                 .uri("/transactions/payment")
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(request)
                 .exchange()
                 .expectStatus()
-                .isCreated();
+                .isCreated()
+                .returnResult(TransactionResponse.class)
+                .getResponseBody();
 
-        // Second request with same key returns 409 Conflict
-        restTestClient
+        assertThat(firstResponse).isNotNull();
+
+        // Second request with same key replays the original response (201 Created)
+        TransactionResponse secondResponse = restTestClient
                 .post()
                 .uri("/transactions/payment")
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(request)
                 .exchange()
                 .expectStatus()
-                .isEqualTo(HttpStatus.CONFLICT);
+                .isCreated()
+                .returnResult(TransactionResponse.class)
+                .getResponseBody();
+
+        assertThat(secondResponse).isNotNull();
+        assertThat(secondResponse.getTransactionId()).isEqualTo(firstResponse.getTransactionId());
     }
 
     @Test
