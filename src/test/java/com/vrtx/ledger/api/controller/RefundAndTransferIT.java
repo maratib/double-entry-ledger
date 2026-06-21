@@ -257,7 +257,7 @@ public class RefundAndTransferIT extends BaseIT {
     }
 
     @Test
-    void shouldReturn409ForDuplicateRefund() {
+    void shouldReplayRefundResponseForDuplicateIdempotencyKey() {
         addInitialBalance(userAccount, new BigDecimal("200.00"));
 
         PaymentRequest paymentReq = PaymentRequest.builder()
@@ -281,8 +281,9 @@ public class RefundAndTransferIT extends BaseIT {
 
         UUID originalTxId = paymentResponse.getTransactionId();
 
+        String refundIdemKey = UUID.randomUUID().toString();
         RefundRequest refundReq = RefundRequest.builder()
-                .idempotencyKey(UUID.randomUUID().toString())
+                .idempotencyKey(refundIdemKey)
                 .originalTransactionId(originalTxId)
                 .merchantAccountId(merchantAccount.getId())
                 .customerAccountId(userAccount.getId())
@@ -291,23 +292,48 @@ public class RefundAndTransferIT extends BaseIT {
                 .build();
 
         // First refund works
-        restTestClient
+        TransactionResponse firstRefund = restTestClient
                 .post()
                 .uri("/transactions/refund")
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(refundReq)
                 .exchange()
                 .expectStatus()
-                .isCreated();
+                .isCreated()
+                .returnResult(TransactionResponse.class)
+                .getResponseBody();
 
-        // Second refund returns 409 Conflict (already refunded)
-        restTestClient
+        // Second refund with same idempotency key replays the original response (201 Created)
+        TransactionResponse secondRefund = restTestClient
                 .post()
                 .uri("/transactions/refund")
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(refundReq)
                 .exchange()
                 .expectStatus()
-                .isEqualTo(HttpStatus.CONFLICT);
+                .isCreated()
+                .returnResult(TransactionResponse.class)
+                .getResponseBody();
+
+        assertThat(secondRefund.getTransactionId()).isEqualTo(firstRefund.getTransactionId());
+
+        // A separate refund request with a different idempotency key returns 400 Bad Request
+        RefundRequest differentRefundReq = RefundRequest.builder()
+                .idempotencyKey(UUID.randomUUID().toString())
+                .originalTransactionId(originalTxId)
+                .merchantAccountId(merchantAccount.getId())
+                .customerAccountId(userAccount.getId())
+                .amount(new BigDecimal("50.00"))
+                .currency("USD")
+                .build();
+
+        restTestClient
+                .post()
+                .uri("/transactions/refund")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(differentRefundReq)
+                .exchange()
+                .expectStatus()
+                .isEqualTo(HttpStatus.BAD_REQUEST);
     }
 }

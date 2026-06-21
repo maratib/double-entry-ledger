@@ -1,4 +1,4 @@
-# VRTX Ledger System
+# Double Entry Ledger System
 
 An enterprise-grade double-entry financial ledger service built with Spring Boot 4.1.0, Java 21, and PostgreSQL 18. 
 
@@ -81,3 +81,23 @@ For in-depth explanations, refer to:
 
 - [LinkedIn Profile](https://www.linkedin.com/in/maratibali)
 - [Blog](https://maratib.github.io)
+
+I have received the following feedback on the assignment, please create a plan to address the feedback. First create the whole plan docs1/plan1.md and let me confirm it, here is the feedback:
+
+Hi Maratib,
+
+Thank you for the time you put into the VRTX ledger assignment. We genuinely enjoyed reviewing it. The double-entry modeling was correct, the code was clean and well-organized, and the Flyway migrations, Testcontainers setup, and API docs were all solid.
+
+After review, we've decided not to move forward for the senior role. The decision came down to a few areas we'd expect a senior to own around concurrency and correctness:
+
+Deadlock risk: Accounts are locked in request order, so two transfers in opposite directions (A→B and B→A) can deadlock. A consistent lock ordering (e.g. sort by ID) or a retry was missing.
+
+Idempotency race: The check-then-insert pattern isn't atomic under true concurrency, and a duplicate surfaces as HTTP 500 rather than 409. The original response is never replayed.
+
+No concurrency tests: Since concurrency was the headline requirement, we looked for a test that runs parallel requests to prove the locking holds, but didn't find one.
+
+Duplication: The four transaction flows are near-identical and would benefit from a shared template/strategy.
+
+These are very fixable, and the fundamentals are clearly there. We'd be happy to stay in touch for future roles, and I'd encourage you to keep building in this space.
+
+Wishing you the best,

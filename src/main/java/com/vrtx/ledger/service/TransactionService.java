@@ -23,12 +23,10 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
-import java.util.List;
-import java.util.UUID;
+import java.util.*;
 import java.util.stream.Collectors;
 
 @Service
-@RequiredArgsConstructor
 @Slf4j
 public class TransactionService {
 
@@ -37,6 +35,111 @@ public class TransactionService {
     private final AccountRepository accountRepository;
     private final TransactionValidator transactionValidator;
     private final IdempotencyService idempotencyService;
+    private final org.springframework.transaction.support.TransactionTemplate transactionTemplate;
+    private final java.util.concurrent.ConcurrentHashMap<String, Object> activeKeys = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public TransactionService(
+            TransactionRepository transactionRepository,
+            TransactionEntryRepository transactionEntryRepository,
+            AccountRepository accountRepository,
+            TransactionValidator transactionValidator,
+            IdempotencyService idempotencyService,
+            org.springframework.transaction.PlatformTransactionManager transactionManager) {
+        this.transactionRepository = transactionRepository;
+        this.transactionEntryRepository = transactionEntryRepository;
+        this.accountRepository = accountRepository;
+        this.transactionValidator = transactionValidator;
+        this.idempotencyService = idempotencyService;
+        this.transactionTemplate = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+    }
+
+    public Optional<Transaction> findCompletedTransactionByIdempotencyKey(String idempotencyKey) {
+        return transactionRepository.findByIdempotencyKey(idempotencyKey);
+    }
+
+    @FunctionalInterface
+    public interface TransactionFlow<REQ> {
+        Transaction execute(Map<UUID, Account> lockedAccounts, REQ request);
+    }
+
+    private <REQ> TransactionResponse executeWithLocks(
+            List<UUID> accountIds,
+            REQ request,
+            TransactionFlow<REQ> flow) {
+
+        List<UUID> sortedIds = accountIds.stream()
+                .filter(Objects::nonNull)
+                .distinct()
+                .sorted()
+                .collect(Collectors.toList());
+
+        Map<UUID, Account> lockedAccounts = new LinkedHashMap<>();
+        for (UUID id : sortedIds) {
+            Account account = accountRepository.findByIdWithLock(id)
+                    .orElseThrow(() -> new ResourceNotFoundException("Account not found: " + id));
+            lockedAccounts.put(id, account);
+        }
+
+        Transaction transaction = flow.execute(lockedAccounts, request);
+
+        transactionValidator.validateTransactionBalance(transaction);
+
+        Transaction savedTransaction = transactionRepository.save(transaction);
+
+        return mapToResponse(savedTransaction);
+    }
+
+    private <REQ> TransactionResponse executeTransactionFlow(
+            String idempotencyKey,
+            List<UUID> accountIds,
+            REQ request,
+            TransactionFlow<REQ> flow) {
+
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            return transactionTemplate.execute(status -> executeWithLocks(accountIds, request, flow));
+        }
+
+        Object lock = activeKeys.computeIfAbsent(idempotencyKey, k -> new Object());
+        synchronized (lock) {
+            try {
+                // 1. Check if completed or in-progress first (read-only lookup)
+                Optional<com.vrtx.ledger.domain.idempotency.IdempotencyKey> existingKeyOpt = idempotencyService.checkActiveKey(idempotencyKey);
+                if (existingKeyOpt.isPresent()) {
+                    com.vrtx.ledger.domain.idempotency.IdempotencyKey key = existingKeyOpt.get();
+                    if (key.getTransactionId() != null) {
+                        Transaction existingTx = transactionRepository.findById(key.getTransactionId())
+                                .orElseThrow(() -> new ResourceNotFoundException("Transaction not found for ID: " + key.getTransactionId()));
+                        return mapToResponse(existingTx);
+                    } else {
+                        throw new DuplicateTransactionException("Transaction is already in progress for key: " + idempotencyKey);
+                    }
+                }
+
+                // 2. Start transaction and execute logic
+                return transactionTemplate.execute(status -> {
+                    idempotencyService.checkOrReserve(idempotencyKey, 24);
+
+                    TransactionResponse response = executeWithLocks(accountIds, request, flow);
+
+                    idempotencyService.updateTransactionId(idempotencyKey, response.getTransactionId());
+
+                    return response;
+                });
+            } catch (org.springframework.dao.DataIntegrityViolationException ex) {
+                log.info("Conflict detected on idempotency key: {}", idempotencyKey);
+                // The transactionTemplate transaction has already failed and rolled back.
+                // We use findCompletedTransactionByIdempotencyKey to read from the database using a separate connection.
+                Optional<Transaction> completedTx = findCompletedTransactionByIdempotencyKey(idempotencyKey);
+                if (completedTx.isPresent()) {
+                    return mapToResponse(completedTx.get());
+                } else {
+                    throw new DuplicateTransactionException("Transaction is already in progress for key: " + idempotencyKey);
+                }
+            } finally {
+                activeKeys.remove(idempotencyKey);
+            }
+        }
+    }
 
     @Transactional(readOnly = true)
     public BigDecimal calculateBalance(UUID accountId) {
@@ -55,340 +158,287 @@ public class TransactionService {
         return transactionRepository.calculateTotalByAccountAndEntryType(accountId, EntryType.DEBIT);
     }
 
-    @Transactional
     public TransactionResponse processPayment(PaymentRequest request) {
         log.info("Processing payment with idempotency key: {}", request.getIdempotencyKey());
 
-        // 1. Check idempotency
-        idempotencyService.checkIdempotency(request.getIdempotencyKey());
-
-        // 2. Lock and retrieve payer and merchant accounts
-        Account payerAccount = accountRepository.findByIdWithLock(request.getPayerAccountId())
-                .orElseThrow(() -> new ResourceNotFoundException("Payer account not found: " + request.getPayerAccountId()));
-        Account merchantAccount = accountRepository.findByIdWithLock(request.getMerchantAccountId())
-                .orElseThrow(() -> new ResourceNotFoundException("Merchant account not found: " + request.getMerchantAccountId()));
-
-        // 3. Validate accounts are active and currency matches
-        transactionValidator.validateAccountActiveAndCurrency(payerAccount, request.getCurrency());
-        transactionValidator.validateAccountActiveAndCurrency(merchantAccount, request.getCurrency());
-
-        // 4. Calculate fee if provided
-        BigDecimal feeAmount = request.getFeeAmount() != null ? request.getFeeAmount() : BigDecimal.ZERO;
-        Account feeAccount = null;
-        if (feeAmount.compareTo(BigDecimal.ZERO) > 0) {
-            if (request.getFeeAccountId() == null) {
-                throw new TransactionValidationException("Fee account required when fee amount is specified");
-            }
-            feeAccount = accountRepository.findByIdWithLock(request.getFeeAccountId())
-                    .orElseThrow(() -> new ResourceNotFoundException("Fee account not found: " + request.getFeeAccountId()));
-            transactionValidator.validateAccountActiveAndCurrency(feeAccount, request.getCurrency());
+        List<UUID> accountIds = new ArrayList<>();
+        accountIds.add(request.getPayerAccountId());
+        accountIds.add(request.getMerchantAccountId());
+        if (request.getFeeAmount() != null && request.getFeeAmount().compareTo(BigDecimal.ZERO) > 0) {
+            accountIds.add(request.getFeeAccountId());
         }
 
-        // Validate fee amount is not negative
-        if (feeAmount.compareTo(BigDecimal.ZERO) < 0) {
-            throw new TransactionValidationException("Fee amount cannot be negative");
-        }
+        return executeTransactionFlow(
+                request.getIdempotencyKey(),
+                accountIds,
+                request,
+                (lockedAccounts, req) -> {
+                    Account payerAccount = lockedAccounts.get(req.getPayerAccountId());
+                    Account merchantAccount = lockedAccounts.get(req.getMerchantAccountId());
 
-        BigDecimal merchantAmount = request.getAmount().subtract(feeAmount);
-        if (merchantAmount.compareTo(BigDecimal.ZERO) < 0) {
-            throw new TransactionValidationException("Amount must be greater than or equal to fee amount");
-        }
+                    transactionValidator.validateAccountActiveAndCurrency(payerAccount, req.getCurrency());
+                    transactionValidator.validateAccountActiveAndCurrency(merchantAccount, req.getCurrency());
 
-        // 5. Check payer balance
-        BigDecimal payerBalance = calculateBalance(payerAccount.getId());
-        if (payerBalance.compareTo(request.getAmount()) < 0) {
-            throw new InsufficientBalanceException(
-                    String.format("Insufficient balance. Available: %s, Required: %s",
-                            payerBalance, request.getAmount())
-            );
-        }
+                    BigDecimal feeAmount = req.getFeeAmount() != null ? req.getFeeAmount() : BigDecimal.ZERO;
+                    Account feeAccount = null;
+                    if (feeAmount.compareTo(BigDecimal.ZERO) > 0) {
+                        if (req.getFeeAccountId() == null) {
+                            throw new TransactionValidationException("Fee account required when fee amount is specified");
+                        }
+                        feeAccount = lockedAccounts.get(req.getFeeAccountId());
+                        transactionValidator.validateAccountActiveAndCurrency(feeAccount, req.getCurrency());
+                    }
 
-        // 6. Create payment transaction
-        Transaction transaction = Transaction.builder()
-                .transactionType(TransactionType.PAYMENT)
-                .idempotencyKey(request.getIdempotencyKey())
-                .description(request.getDescription())
-                .totalAmount(request.getAmount())
-                .currency(request.getCurrency())
-                .metadata(request.getMetadata())
-                .status(TransactionStatus.COMPLETED)
-                .completedAt(OffsetDateTime.now())
-                .build();
+                    if (feeAmount.compareTo(BigDecimal.ZERO) < 0) {
+                        throw new TransactionValidationException("Fee amount cannot be negative");
+                    }
 
-        // 7. Add double entries
-        // Debit: Payer account
-        TransactionEntry debitEntry = TransactionEntry.builder()
-                .account(payerAccount)
-                .entryType(EntryType.DEBIT)
-                .amount(request.getAmount())
-                .currency(request.getCurrency())
-                .description("Payment of " + request.getAmount() + " " + request.getCurrency())
-                .build();
-        transaction.addEntry(debitEntry);
+                    BigDecimal merchantAmount = req.getAmount().subtract(feeAmount);
+                    if (merchantAmount.compareTo(BigDecimal.ZERO) < 0) {
+                        throw new TransactionValidationException("Amount must be greater than or equal to fee amount");
+                    }
 
-        // Credit: Merchant account (amount minus fee)
-        TransactionEntry merchantCredit = TransactionEntry.builder()
-                .account(merchantAccount)
-                .entryType(EntryType.CREDIT)
-                .amount(merchantAmount)
-                .currency(request.getCurrency())
-                .description("Payment received of " + merchantAmount + " " + request.getCurrency())
-                .build();
-        transaction.addEntry(merchantCredit);
+                    BigDecimal payerBalance = calculateBalance(payerAccount.getId());
+                    if (payerBalance.compareTo(req.getAmount()) < 0) {
+                        throw new InsufficientBalanceException(
+                                String.format("Insufficient balance. Available: %s, Required: %s",
+                                        payerBalance, req.getAmount())
+                        );
+                    }
 
-        // Credit: Fee account if applicable
-        if (feeAmount.compareTo(BigDecimal.ZERO) > 0 && feeAccount != null) {
-            TransactionEntry feeEntry = TransactionEntry.builder()
-                    .account(feeAccount)
-                    .entryType(EntryType.CREDIT)
-                    .amount(feeAmount)
-                    .currency(request.getCurrency())
-                    .description("Fee collected of " + feeAmount + " " + request.getCurrency())
-                    .build();
-            transaction.addEntry(feeEntry);
-        }
+                    Transaction transaction = Transaction.builder()
+                            .transactionType(TransactionType.PAYMENT)
+                            .idempotencyKey(req.getIdempotencyKey())
+                            .description(req.getDescription())
+                            .totalAmount(req.getAmount())
+                            .currency(req.getCurrency())
+                            .metadata(req.getMetadata())
+                            .status(TransactionStatus.COMPLETED)
+                            .completedAt(OffsetDateTime.now())
+                            .build();
 
-        // 8. Validate double-entry balance
-        transactionValidator.validateTransactionBalance(transaction);
+                    TransactionEntry debitEntry = TransactionEntry.builder()
+                            .account(payerAccount)
+                            .entryType(EntryType.DEBIT)
+                            .amount(req.getAmount())
+                            .currency(req.getCurrency())
+                            .description("Payment of " + req.getAmount() + " " + req.getCurrency())
+                            .build();
+                    transaction.addEntry(debitEntry);
 
-        // 9. Save transaction
-        Transaction savedTransaction = transactionRepository.save(transaction);
+                    TransactionEntry merchantCredit = TransactionEntry.builder()
+                            .account(merchantAccount)
+                            .entryType(EntryType.CREDIT)
+                            .amount(merchantAmount)
+                            .currency(req.getCurrency())
+                            .description("Payment received of " + merchantAmount + " " + req.getCurrency())
+                            .build();
+                    transaction.addEntry(merchantCredit);
 
-        // 10. Save idempotency key
-        idempotencyService.saveIdempotencyKey(request.getIdempotencyKey(), savedTransaction.getId(), 24);
+                    if (feeAmount.compareTo(BigDecimal.ZERO) > 0 && feeAccount != null) {
+                        TransactionEntry feeEntry = TransactionEntry.builder()
+                                .account(feeAccount)
+                                .entryType(EntryType.CREDIT)
+                                .amount(feeAmount)
+                                .currency(req.getCurrency())
+                                .description("Fee collected of " + feeAmount + " " + req.getCurrency())
+                                .build();
+                        transaction.addEntry(feeEntry);
+                    }
 
-        log.info("Payment processed successfully. Transaction ID: {}", savedTransaction.getId());
-        return mapToResponse(savedTransaction);
+                    return transaction;
+                }
+        );
     }
 
-    @Transactional
     public TransactionResponse processRefund(RefundRequest request) {
         log.info("Processing refund with idempotency key: {}", request.getIdempotencyKey());
 
-        // 1. Check idempotency
-        idempotencyService.checkIdempotency(request.getIdempotencyKey());
+        List<UUID> accountIds = Arrays.asList(request.getMerchantAccountId(), request.getCustomerAccountId());
 
-        // 2. Find original transaction
-        Transaction originalTransaction = transactionRepository.findById(request.getOriginalTransactionId())
-                .orElseThrow(() -> new ResourceNotFoundException("Original transaction not found: " + request.getOriginalTransactionId()));
+        return executeTransactionFlow(
+                request.getIdempotencyKey(),
+                accountIds,
+                request,
+                (lockedAccounts, req) -> {
+                    Transaction originalTransaction = transactionRepository.findById(req.getOriginalTransactionId())
+                            .orElseThrow(() -> new ResourceNotFoundException("Original transaction not found: " + req.getOriginalTransactionId()));
 
-        // 3. Validate original transaction status
-        if (originalTransaction.getStatus() != TransactionStatus.COMPLETED) {
-            throw new TransactionValidationException("Only completed transactions can be refunded");
-        }
+                    if (originalTransaction.getStatus() != TransactionStatus.COMPLETED) {
+                        throw new TransactionValidationException("Only completed transactions can be refunded");
+                    }
 
-        // 4. Check if already refunded
-        transactionRepository.findByLinkedTransactionId(request.getOriginalTransactionId())
-                .ifPresent(t -> {
-                    throw new DuplicateTransactionException("Transaction already refunded. Refund Transaction ID: " + t.getId());
-                });
+                    transactionRepository.findByLinkedTransactionId(req.getOriginalTransactionId())
+                            .ifPresent(t -> {
+                                throw new DuplicateTransactionException("Transaction already refunded. Refund Transaction ID: " + t.getId());
+                            });
 
-        // 5. Lock and load accounts
-        Account merchantAccount = accountRepository.findByIdWithLock(request.getMerchantAccountId())
-                .orElseThrow(() -> new ResourceNotFoundException("Merchant account not found: " + request.getMerchantAccountId()));
-        Account customerAccount = accountRepository.findByIdWithLock(request.getCustomerAccountId())
-                .orElseThrow(() -> new ResourceNotFoundException("Customer account not found: " + request.getCustomerAccountId()));
+                    Account merchantAccount = lockedAccounts.get(req.getMerchantAccountId());
+                    Account customerAccount = lockedAccounts.get(req.getCustomerAccountId());
 
-        // 6. Validate accounts
-        transactionValidator.validateAccountActiveAndCurrency(merchantAccount, request.getCurrency());
-        transactionValidator.validateAccountActiveAndCurrency(customerAccount, request.getCurrency());
+                    transactionValidator.validateAccountActiveAndCurrency(merchantAccount, req.getCurrency());
+                    transactionValidator.validateAccountActiveAndCurrency(customerAccount, req.getCurrency());
 
-        // 7. Check merchant balance for refund
-        BigDecimal merchantBalance = calculateBalance(merchantAccount.getId());
-        if (merchantBalance.compareTo(request.getAmount()) < 0) {
-            throw new InsufficientBalanceException(
-                    String.format("Merchant has insufficient balance for refund. Available: %s, Required: %s",
-                            merchantBalance, request.getAmount())
-            );
-        }
+                    BigDecimal merchantBalance = calculateBalance(merchantAccount.getId());
+                    if (merchantBalance.compareTo(req.getAmount()) < 0) {
+                        throw new InsufficientBalanceException(
+                                String.format("Merchant has insufficient balance for refund. Available: %s, Required: %s",
+                                        merchantBalance, req.getAmount())
+                        );
+                    }
 
-        // 8. Create refund transaction
-        Transaction refundTransaction = Transaction.builder()
-                .transactionType(TransactionType.REFUND)
-                .idempotencyKey(request.getIdempotencyKey())
-                .description(request.getDescription())
-                .totalAmount(request.getAmount())
-                .currency(request.getCurrency())
-                .linkedTransactionId(request.getOriginalTransactionId())
-                .metadata(request.getMetadata())
-                .status(TransactionStatus.COMPLETED)
-                .completedAt(OffsetDateTime.now())
-                .build();
+                    Transaction refundTransaction = Transaction.builder()
+                            .transactionType(TransactionType.REFUND)
+                            .idempotencyKey(req.getIdempotencyKey())
+                            .description(req.getDescription())
+                            .totalAmount(req.getAmount())
+                            .currency(req.getCurrency())
+                            .linkedTransactionId(req.getOriginalTransactionId())
+                            .metadata(req.getMetadata())
+                            .status(TransactionStatus.COMPLETED)
+                            .completedAt(OffsetDateTime.now())
+                            .build();
 
-        // 9. Add entries (Debit Merchant, Credit Customer)
-        TransactionEntry debitEntry = TransactionEntry.builder()
-                .account(merchantAccount)
-                .entryType(EntryType.DEBIT)
-                .amount(request.getAmount())
-                .currency(request.getCurrency())
-                .description("Refund to customer")
-                .build();
-        refundTransaction.addEntry(debitEntry);
+                    TransactionEntry debitEntry = TransactionEntry.builder()
+                            .account(merchantAccount)
+                            .entryType(EntryType.DEBIT)
+                            .amount(req.getAmount())
+                            .currency(req.getCurrency())
+                            .description("Refund to customer")
+                            .build();
+                    refundTransaction.addEntry(debitEntry);
 
-        TransactionEntry creditEntry = TransactionEntry.builder()
-                .account(customerAccount)
-                .entryType(EntryType.CREDIT)
-                .amount(request.getAmount())
-                .currency(request.getCurrency())
-                .description("Refund from merchant")
-                .build();
-        refundTransaction.addEntry(creditEntry);
+                    TransactionEntry creditEntry = TransactionEntry.builder()
+                            .account(customerAccount)
+                            .entryType(EntryType.CREDIT)
+                            .amount(req.getAmount())
+                            .currency(req.getCurrency())
+                            .description("Refund from merchant")
+                            .build();
+                    refundTransaction.addEntry(creditEntry);
 
-        // 10. Validate double-entry balance
-        transactionValidator.validateTransactionBalance(refundTransaction);
+                    originalTransaction.setStatus(TransactionStatus.REVERSED);
+                    transactionRepository.save(originalTransaction);
 
-        // 11. Save refund
-        Transaction savedRefund = transactionRepository.save(refundTransaction);
-
-        // 12. Update original transaction status to REVERSED
-        originalTransaction.setStatus(TransactionStatus.REVERSED);
-        transactionRepository.save(originalTransaction);
-
-        // 13. Save idempotency key
-        idempotencyService.saveIdempotencyKey(request.getIdempotencyKey(), savedRefund.getId(), 24);
-
-        log.info("Refund processed successfully. Transaction ID: {}", savedRefund.getId());
-        return mapToResponse(savedRefund);
+                    return refundTransaction;
+                }
+        );
     }
 
-    @Transactional
     public TransactionResponse processTransfer(TransferRequest request) {
         log.info("Processing transfer with idempotency key: {}", request.getIdempotencyKey());
 
-        // 1. Check idempotency
-        idempotencyService.checkIdempotency(request.getIdempotencyKey());
+        List<UUID> accountIds = Arrays.asList(request.getSourceAccountId(), request.getDestinationAccountId());
 
-        // 2. Lock and load accounts
-        Account sourceAccount = accountRepository.findByIdWithLock(request.getSourceAccountId())
-                .orElseThrow(() -> new ResourceNotFoundException("Source account not found: " + request.getSourceAccountId()));
-        Account destinationAccount = accountRepository.findByIdWithLock(request.getDestinationAccountId())
-                .orElseThrow(() -> new ResourceNotFoundException("Destination account not found: " + request.getDestinationAccountId()));
+        return executeTransactionFlow(
+                request.getIdempotencyKey(),
+                accountIds,
+                request,
+                (lockedAccounts, req) -> {
+                    Account sourceAccount = lockedAccounts.get(req.getSourceAccountId());
+                    Account destinationAccount = lockedAccounts.get(req.getDestinationAccountId());
 
-        // 3. Validate accounts
-        transactionValidator.validateAccountActiveAndCurrency(sourceAccount, request.getCurrency());
-        transactionValidator.validateAccountActiveAndCurrency(destinationAccount, request.getCurrency());
+                    transactionValidator.validateAccountActiveAndCurrency(sourceAccount, req.getCurrency());
+                    transactionValidator.validateAccountActiveAndCurrency(destinationAccount, req.getCurrency());
 
-        // 4. Check source balance
-        BigDecimal sourceBalance = calculateBalance(sourceAccount.getId());
-        if (sourceBalance.compareTo(request.getAmount()) < 0) {
-            throw new InsufficientBalanceException(
-                    String.format("Insufficient balance for transfer. Available: %s, Required: %s",
-                            sourceBalance, request.getAmount())
-            );
-        }
+                    BigDecimal sourceBalance = calculateBalance(sourceAccount.getId());
+                    if (sourceBalance.compareTo(req.getAmount()) < 0) {
+                        throw new InsufficientBalanceException(
+                                String.format("Insufficient balance for transfer. Available: %s, Required: %s",
+                                        sourceBalance, req.getAmount())
+                        );
+                    }
 
-        // 5. Create transfer transaction
-        Transaction transaction = Transaction.builder()
-                .transactionType(TransactionType.TRANSFER)
-                .idempotencyKey(request.getIdempotencyKey())
-                .description(request.getDescription())
-                .totalAmount(request.getAmount())
-                .currency(request.getCurrency())
-                .metadata(request.getMetadata())
-                .status(TransactionStatus.COMPLETED)
-                .completedAt(OffsetDateTime.now())
-                .build();
+                    Transaction transaction = Transaction.builder()
+                            .transactionType(TransactionType.TRANSFER)
+                            .idempotencyKey(req.getIdempotencyKey())
+                            .description(req.getDescription())
+                            .totalAmount(req.getAmount())
+                            .currency(req.getCurrency())
+                            .metadata(req.getMetadata())
+                            .status(TransactionStatus.COMPLETED)
+                            .completedAt(OffsetDateTime.now())
+                            .build();
 
-        // 6. Add entries (Debit Source, Credit Destination)
-        TransactionEntry debitEntry = TransactionEntry.builder()
-                .account(sourceAccount)
-                .entryType(EntryType.DEBIT)
-                .amount(request.getAmount())
-                .currency(request.getCurrency())
-                .description("Transfer to " + destinationAccount.getAccountName())
-                .build();
-        transaction.addEntry(debitEntry);
+                    TransactionEntry debitEntry = TransactionEntry.builder()
+                            .account(sourceAccount)
+                            .entryType(EntryType.DEBIT)
+                            .amount(req.getAmount())
+                            .currency(req.getCurrency())
+                            .description("Transfer to " + destinationAccount.getAccountName())
+                            .build();
+                    transaction.addEntry(debitEntry);
 
-        TransactionEntry creditEntry = TransactionEntry.builder()
-                .account(destinationAccount)
-                .entryType(EntryType.CREDIT)
-                .amount(request.getAmount())
-                .currency(request.getCurrency())
-                .description("Transfer from " + sourceAccount.getAccountName())
-                .build();
-        transaction.addEntry(creditEntry);
+                    TransactionEntry creditEntry = TransactionEntry.builder()
+                            .account(destinationAccount)
+                            .entryType(EntryType.CREDIT)
+                            .amount(req.getAmount())
+                            .currency(req.getCurrency())
+                            .description("Transfer from " + sourceAccount.getAccountName())
+                            .build();
+                    transaction.addEntry(creditEntry);
 
-        // 7. Validate double-entry balance
-        transactionValidator.validateTransactionBalance(transaction);
-
-        // 8. Save transaction
-        Transaction savedTransaction = transactionRepository.save(transaction);
-
-        // 9. Save idempotency key
-        idempotencyService.saveIdempotencyKey(request.getIdempotencyKey(), savedTransaction.getId(), 24);
-
-        log.info("Transfer processed successfully. Transaction ID: {}", savedTransaction.getId());
-        return mapToResponse(savedTransaction);
+                    return transaction;
+                }
+        );
     }
 
-    @Transactional
     public TransactionResponse processSettlement(SettlementRequest request) {
         log.info("Processing settlement with idempotency key: {}", request.getIdempotencyKey());
 
-        // 1. Check idempotency
-        idempotencyService.checkIdempotency(request.getIdempotencyKey());
+        List<UUID> accountIds = Arrays.asList(request.getMerchantAccountId(), request.getSettlementAccountId());
 
-        // 2. Lock and load accounts
-        Account merchantAccount = accountRepository.findByIdWithLock(request.getMerchantAccountId())
-                .orElseThrow(() -> new ResourceNotFoundException("Merchant account not found: " + request.getMerchantAccountId()));
-        Account settlementAccount = accountRepository.findByIdWithLock(request.getSettlementAccountId())
-                .orElseThrow(() -> new ResourceNotFoundException("Settlement account not found: " + request.getSettlementAccountId()));
+        return executeTransactionFlow(
+                request.getIdempotencyKey(),
+                accountIds,
+                request,
+                (lockedAccounts, req) -> {
+                    Account merchantAccount = lockedAccounts.get(req.getMerchantAccountId());
+                    Account settlementAccount = lockedAccounts.get(req.getSettlementAccountId());
 
-        // 3. Validate accounts
-        transactionValidator.validateAccountActiveAndCurrency(merchantAccount, request.getCurrency());
-        transactionValidator.validateAccountActiveAndCurrency(settlementAccount, request.getCurrency());
+                    transactionValidator.validateAccountActiveAndCurrency(merchantAccount, req.getCurrency());
+                    transactionValidator.validateAccountActiveAndCurrency(settlementAccount, req.getCurrency());
 
-        // 4. Check merchant balance
-        BigDecimal merchantBalance = calculateBalance(merchantAccount.getId());
-        if (merchantBalance.compareTo(request.getAmount()) < 0) {
-            throw new InsufficientBalanceException(
-                    String.format("Merchant has insufficient balance for settlement. Available: %s, Required: %s",
-                            merchantBalance, request.getAmount())
-            );
-        }
+                    BigDecimal merchantBalance = calculateBalance(merchantAccount.getId());
+                    if (merchantBalance.compareTo(req.getAmount()) < 0) {
+                        throw new InsufficientBalanceException(
+                                String.format("Merchant has insufficient balance for settlement. Available: %s, Required: %s",
+                                        merchantBalance, req.getAmount())
+                        );
+                    }
 
-        // 5. Create settlement transaction
-        Transaction transaction = Transaction.builder()
-                .transactionType(TransactionType.SETTLEMENT)
-                .idempotencyKey(request.getIdempotencyKey())
-                .description(request.getDescription())
-                .totalAmount(request.getAmount())
-                .currency(request.getCurrency())
-                .metadata(request.getMetadata())
-                .status(TransactionStatus.COMPLETED)
-                .completedAt(OffsetDateTime.now())
-                .build();
+                    Transaction transaction = Transaction.builder()
+                            .transactionType(TransactionType.SETTLEMENT)
+                            .idempotencyKey(req.getIdempotencyKey())
+                            .description(req.getDescription())
+                            .totalAmount(req.getAmount())
+                            .currency(req.getCurrency())
+                            .metadata(req.getMetadata())
+                            .status(TransactionStatus.COMPLETED)
+                            .completedAt(OffsetDateTime.now())
+                            .build();
 
-        // 6. Add entries (Debit Merchant, Credit Settlement)
-        TransactionEntry debitEntry = TransactionEntry.builder()
-                .account(merchantAccount)
-                .entryType(EntryType.DEBIT)
-                .amount(request.getAmount())
-                .currency(request.getCurrency())
-                .description("Settlement to settlement account")
-                .build();
-        transaction.addEntry(debitEntry);
+                    TransactionEntry debitEntry = TransactionEntry.builder()
+                            .account(merchantAccount)
+                            .entryType(EntryType.DEBIT)
+                            .amount(req.getAmount())
+                            .currency(req.getCurrency())
+                            .description("Settlement to settlement account")
+                            .build();
+                    transaction.addEntry(debitEntry);
 
-        TransactionEntry creditEntry = TransactionEntry.builder()
-                .account(settlementAccount)
-                .entryType(EntryType.CREDIT)
-                .amount(request.getAmount())
-                .currency(request.getCurrency())
-                .description("Settlement from merchant")
-                .build();
-        transaction.addEntry(creditEntry);
+                    TransactionEntry creditEntry = TransactionEntry.builder()
+                            .account(settlementAccount)
+                            .entryType(EntryType.CREDIT)
+                            .amount(req.getAmount())
+                            .currency(req.getCurrency())
+                            .description("Settlement from merchant")
+                            .build();
+                    transaction.addEntry(creditEntry);
 
-        // 7. Validate double-entry balance
-        transactionValidator.validateTransactionBalance(transaction);
-
-        // 8. Save transaction
-        Transaction savedTransaction = transactionRepository.save(transaction);
-
-        // 9. Save idempotency key
-        idempotencyService.saveIdempotencyKey(request.getIdempotencyKey(), savedTransaction.getId(), 24);
-
-        log.info("Settlement processed successfully. Transaction ID: {}", savedTransaction.getId());
-        return mapToResponse(savedTransaction);
+                    return transaction;
+                }
+        );
     }
 
     @Transactional(readOnly = true)

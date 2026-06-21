@@ -84,6 +84,12 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.NOT_FOUND).body(error);
     }
 
+    @ExceptionHandler(IdempotencyReplayException.class)
+    public ResponseEntity<com.vrtx.ledger.api.dto.response.TransactionResponse> handleIdempotencyReplay(IdempotencyReplayException ex) {
+        log.info("Replaying transaction response for duplicate request");
+        return ResponseEntity.status(HttpStatus.CREATED).body(ex.getResponse());
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ErrorResponse> handleGenericException(Exception ex) {
         log.error("Unexpected error: ", ex);
