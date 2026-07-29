@@ -1,4 +1,4 @@
-# Double Entry Ledger System
+# Double Entry Ledger System Spring Boot
 
 An enterprise-grade double-entry financial ledger service built with Spring Boot 4.1.0, Java 21, and PostgreSQL 18. 
 
